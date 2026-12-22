@@ -48,6 +48,7 @@ def test_mac_m2_8gb_preset_yaml_is_valid():
     assert data["model"]["provider"] == "smrika"
     assert data["model"]["default"] == "smrika-hybrid"
     assert data["model"]["base_url"] == "http://127.0.0.1:8788/v1"
+    assert data["model"]["context_length"] == 8192
     assert data["max_concurrent_sessions"] == 2
     assert data["browser"]["inactivity_timeout"] == 60
     assert data["stt"]["enabled"] is False

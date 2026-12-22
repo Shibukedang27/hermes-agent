@@ -11,6 +11,9 @@ model:
   default: "smrika-hybrid"
   provider: "smrika"
   base_url: "http://127.0.0.1:8788/v1"
+  # The local bridge/Ollama run with num_ctx 4096; without this Hermes assumes 256,000
+  # tokens and delays compression far past what the local models can hold.
+  context_length: 8192
 
 # Tight SQLite WAL caps for low disk & memory overhead on macOS APFS
 database:
