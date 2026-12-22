@@ -102,9 +102,8 @@ if [ "$INSTALL_LAUNCHD" -eq 1 ] && [ "$(uname -s)" = "Darwin" ]; then
   <string>com.shibukedang27.smrika-brain</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$ROOT_DIR/.venv/bin/python</string>
-    <string>-m</string>
-    <string>smrika_brain.server</string>
+    <string>/bin/bash</string>
+    <string>$ROOT_DIR/scripts/smrika-brain</string>
   </array>
   <key>WorkingDirectory</key>
   <string>$ROOT_DIR</string>

@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHON_BIN="${HERMES_PYTHON:-}"
+SMRIKA_HOME_DIR="${SMRIKA_HOME:-$HOME/BABY/baby}"
+PYTHON_BIN="${SMRIKA_PYTHON:-}"
+# SmrikaLM needs torch + tokenizers, which live in Smrika's own venv (~/BABY/baby/.venv),
+# not in Hermes's .venv. Prefer Smrika's interpreter when it can import them.
+if [ -z "$PYTHON_BIN" ] && [ -x "$SMRIKA_HOME_DIR/.venv/bin/python" ] \
+   && "$SMRIKA_HOME_DIR/.venv/bin/python" -c "import torch, tokenizers" >/dev/null 2>&1; then
+  PYTHON_BIN="$SMRIKA_HOME_DIR/.venv/bin/python"
+fi
 if [ -z "$PYTHON_BIN" ]; then
   if [ -x "$ROOT_DIR/.venv/bin/python" ]; then
     PYTHON_BIN="$ROOT_DIR/.venv/bin/python"
@@ -9,4 +16,5 @@ if [ -z "$PYTHON_BIN" ]; then
     PYTHON_BIN="python3"
   fi
 fi
+cd "$ROOT_DIR"
 exec "$PYTHON_BIN" -m smrika_brain.server "$@"
