@@ -1,0 +1,78 @@
+# Hermes Agent — MacBook Air M2 (8 GB Unified Memory) + Smrika Brain Preset
+# Copy to ~/.hermes/config.yaml or run ./scripts/setup-mac-smrika.sh
+
+_config_version: 61
+
+model:
+  # Modes served by the local Smrika Brain bridge (http://127.0.0.1:8788/v1):
+  #   smrika-hybrid  -> SmrikaLM for chat + local Ollama (qwen3.5:2b / gemma3:4b) for tool turns
+  #   smrika-lm      -> SmrikaLM directly (~/BABY/baby/smrika_lm/best.pt on Apple MPS)
+  #   smrika-ollama  -> Local Ollama with Smrika persona & 8 GB memory caps
+  default: "smrika-hybrid"
+  provider: "smrika"
+  base_url: "http://127.0.0.1:8788/v1"
+
+# Tight SQLite WAL caps for low disk & memory overhead on macOS APFS
+database:
+  journal_mode: "wal"
+  wal_autocheckpoint: 500
+  journal_size_limit: 33554432
+
+runtime:
+  nofile_soft_limit: 2048
+  disk_reserve_mb: 16
+
+# Keep concurrency lean on 8 GB unified memory
+max_concurrent_sessions: 2
+group_sessions_per_user: true
+
+# Reap idle headless browser sessions fast to protect 8 GB RAM
+browser:
+  inactivity_timeout: 60
+
+# Aggressive context compression keeps local inference fast and inside 4K ctx
+compression:
+  enabled: true
+  checkpoint_required: false
+  progress_notices: false
+  threshold: 0.45
+  target_ratio: 0.25
+  protect_last_n: 10
+  protect_first_n: 2
+  min_tail_user_messages: 1
+  idle_compact_after_seconds: 300
+
+memory:
+  memory_enabled: true
+  user_profile_enabled: true
+  prefetch_spill_enabled: false
+  memory_char_limit: 2200
+  user_char_limit: 1375
+  nudge_interval: 10
+
+streaming:
+  enabled: true
+
+terminal:
+  backend: "local"
+  cwd: "."
+  timeout: 120
+  home_mode: "auto"
+  lifetime_seconds: 180
+  process_wait_auto_notify: true
+
+# Disable local Whisper STT by default to save RAM on 8 GB Macs (enable when needed)
+stt:
+  enabled: false
+
+agent:
+  reasoning_effort: "low"
+  daybreak: false
+
+display:
+  compact: true
+  bell_on_complete: false
+  bell_on_prompt: false
+
+updates:
+  check: false

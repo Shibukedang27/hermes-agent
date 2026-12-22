@@ -1,0 +1,5 @@
+name: smrika-provider
+kind: model-provider
+version: 1.0.0
+description: Local Smrika brain bridge (SmrikaLM + Ollama hybrid for Apple Silicon Macs)
+author: Mithilesh Kodali
