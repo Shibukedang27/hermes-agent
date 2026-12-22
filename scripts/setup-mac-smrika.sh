@@ -49,7 +49,7 @@ fi
 # Hermes requires Python >=3.11,<3.15 (Homebrew may ship Python 3.15+, so prefer uv + Python 3.14)
 if command -v uv >/dev/null 2>&1; then
   echo "==> Preparing Python 3.14 venv via uv..."
-  uv venv --python 3.14 "$ROOT_DIR/.venv"
+  uv venv --python 3.14 --allow-existing "$ROOT_DIR/.venv"
   uv pip install --python "$ROOT_DIR/.venv/bin/python" -e "$ROOT_DIR"
 else
   echo "[warn] 'uv' not found on PATH. Install with 'brew install uv' if your system python3 is 3.15+."
