@@ -12,7 +12,9 @@ The local bridge (`http://127.0.0.1:8788/v1`) exposes three models to Hermes Age
 
 | Model ID | How it works |
 |---|---|
-| `smrika-hybrid` *(default)* | Uses **SmrikaLM** (`~/BABY/baby/smrika_lm_chat.py` + `smrika_lm/best.pt` on Apple MPS) for conversational turns, and automatically routes tool-calling / tool-result turns to local Ollama (`qwen3.5:2b` or `gemma3:4b`) with Smrika's persona and 8 GB RAM guardrails. |
+| `smrika-hybrid` *(default)* | Uses **SmrikaLM** (`~/BABY/baby/smrika_lm_chat.py` + `smrika_lm/best.pt` on Apple MPS) for conversational turns. Hermes attaches its tool schemas to every request, so the bridge looks at the latest user message instead: short casual chat (`hi`, `em chesthunnav?`) still goes to SmrikaLM in well under a second. Action requests (paths, URLs, commands, code, verbs like run/list/read/search) and mid tool-loop turns (`role: tool` / assistant `tool_calls` after the latest user message) go to the tool backend. |
+| `smrika-groq` | Sends every turn to Groq (falls back to NVIDIA, then Ollama). |
+| `smrika-nvidia` | Sends every turn to NVIDIA NIM (falls back to Groq, then Ollama). |
 | `smrika-lm` | Uses **SmrikaLM** directly (falling back to Ollama only if SmrikaLM is unavailable or declines). |
 | `smrika-ollama` | Routes directly to local Ollama with Smrika's persona, `num_ctx=4096`, and `keep_alive=2m`. You can also pass `ollama:<tag>` (e.g. `ollama:gemma3:4b`). |
 
@@ -46,3 +48,23 @@ hermes
 ```
 
 To use `gemma3:4b` instead of `qwen3.5:2b` for tool-calling turns, pass `--gemma` to `setup-mac-smrika.sh` or set `SMRIKA_OLLAMA_MODEL=gemma3:4b` in `~/.hermes/.env`.
+
+## Fast tool-calling with Groq / NVIDIA NIM
+
+Tool-capable turns use this order:
+
+1. **Groq** if `GROQ_API_KEY` is set (`GROQ_BASE_URL` default `https://api.groq.com/openai/v1`, `GROQ_MODEL` default `llama-3.3-70b-versatile`)
+2. **NVIDIA NIM** if `NVIDIA_API_KEY` is set (`NVIDIA_BASE_URL` default `https://integrate.api.nvidia.com/v1`, `NVIDIA_MODEL` default `meta/llama-3.3-70b-instruct`)
+3. **Local Ollama** (`qwen3.5:2b` / `gemma3:4b`) when offline or no cloud keys are set. Thinking is disabled (`think: false`) so `qwen3.5:2b` skips hidden reasoning tokens. Set `SMRIKA_OLLAMA_THINK=true` to re-enable it.
+
+If a cloud backend errors (offline, rate limited, bad key), the bridge falls through to the next one. `SMRIKA_TOOL_BACKEND=auto|groq|nvidia|ollama` changes the preference (`nvidia` tries NVIDIA first; `ollama` forces local).
+
+These settings are read from the process environment and from `~/.hermes/.env`, and the file is re-read when it changes. To store your keys locally without echoing them:
+
+```bash
+cd ~/hermes-agent && ./scripts/set-smrika-keys.sh
+```
+
+The script prompts with hidden input, writes the keys to `~/.hermes/.env` with `chmod 600`, and restarts the `com.shibukedang27.smrika-brain` LaunchAgent. `GET /health` reports `tool_backend`, `groq_configured`, and `nvidia_configured`, and never returns key values.
+
+Streaming (`stream: true`) is proxied as SSE for SmrikaLM replies and for Groq / NVIDIA / Ollama, including tool-call deltas.

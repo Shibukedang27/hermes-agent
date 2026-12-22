@@ -23,6 +23,7 @@ import dataclasses
 import http.server
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -30,7 +31,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 SMRIKA_SYSTEM_PROMPT = (
@@ -40,6 +41,88 @@ SMRIKA_SYSTEM_PROMPT = (
     "result in this session actually confirms it. When tools are available and a task requires "
     "Mac or coding actions, use the tools cleanly."
 )
+
+
+
+# Keys that may be read from ~/.hermes/.env (process env always wins).
+ENV_FILE_KEYS = (
+    "GROQ_API_KEY",
+    "GROQ_BASE_URL",
+    "GROQ_MODEL",
+    "NVIDIA_API_KEY",
+    "NVIDIA_BASE_URL",
+    "NVIDIA_MODEL",
+    "SMRIKA_TOOL_BACKEND",
+    "SMRIKA_OLLAMA_THINK",
+    "SMRIKA_CASUAL_MAX_CHARS",
+    "SMRIKA_CASUAL_MAX_WORDS",
+)
+
+
+def default_env_file() -> str:
+    explicit = os.environ.get("SMRIKA_ENV_FILE")
+    if explicit:
+        return os.path.expanduser(explicit)
+    hermes_home = os.environ.get("HERMES_HOME")
+    if hermes_home:
+        return os.path.join(os.path.expanduser(hermes_home), ".env")
+    return os.path.expanduser("~/.hermes/.env")
+
+
+def read_env_file(path: str) -> dict[str, str]:
+    """Parse simple KEY=VALUE lines from a dotenv file (never logs values)."""
+    values: dict[str, str] = {}
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return values
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].strip()
+        if key:
+            values[key] = value
+    return values
+
+
+class Settings:
+    """Merged view of process env + ~/.hermes/.env, re-read when the file changes."""
+
+    def __init__(self, env_file: str | None = None) -> None:
+        self.env_file = env_file or default_env_file()
+        self._lock = threading.Lock()
+        self._mtime: float | None = None
+        self._file_values: dict[str, str] = {}
+
+    def _refresh(self) -> None:
+        try:
+            mtime = os.path.getmtime(self.env_file)
+        except OSError:
+            mtime = None
+        if mtime != self._mtime:
+            self._file_values = read_env_file(self.env_file) if mtime is not None else {}
+            self._mtime = mtime
+
+    def get(self, key: str, default: str = "") -> str:
+        env_val = os.environ.get(key)
+        if env_val is not None and env_val.strip():
+            return env_val.strip()
+        if key in ENV_FILE_KEYS:
+            with self._lock:
+                self._refresh()
+                file_val = self._file_values.get(key, "")
+            if file_val.strip():
+                return file_val.strip()
+        return default
 
 
 @dataclasses.dataclass
@@ -70,6 +153,7 @@ class BridgeConfig:
     request_timeout: int = dataclasses.field(
         default_factory=lambda: int(os.environ.get("SMRIKA_REQUEST_TIMEOUT", "120"))
     )
+    env_file: str = dataclasses.field(default_factory=default_env_file)
 
 
 def extract_text_content(content: Any) -> str:
@@ -121,17 +205,106 @@ def messages_to_smrika_turn(messages: list[dict[str, Any]]) -> tuple[str, list[t
     return convo[last_user_idx][1], convo[:last_user_idx][-6:]
 
 
-def needs_tool_capable_backend(payload: dict[str, Any]) -> bool:
-    """Return True when the OpenAI request requires tool-calling or structured output."""
-    if payload.get("tools") or payload.get("functions"):
-        return True
-    if payload.get("response_format"):
-        return True
-    for msg in payload.get("messages") or []:
+# ---------------------------------------------------------------------------
+# Routing: casual chat -> SmrikaLM, action / tool-loop turns -> tool backend
+# ---------------------------------------------------------------------------
+
+ACTION_VERBS = (
+    "run", "read", "write", "search", "browse", "create", "edit", "delete", "install",
+    "check", "find", "list", "open", "email", "schedule", "cron", "profile", "fix",
+    "build", "test", "debug", "fetch", "download",
+    # common inflections / close synonyms
+    "running", "execute", "reading", "writing", "save", "rename", "move", "remove",
+    "kill", "restart", "start", "stop", "launch", "deploy", "commit", "push", "pull",
+    "clone", "grep", "show", "send", "upload", "update", "upgrade", "make", "generate",
+    "compile", "setup", "configure", "uninstall", "inspect", "summarize", "summarise",
+    "analyze", "analyse",
+)
+_ACTION_RE = re.compile(r"\b(?:" + "|".join(sorted(set(ACTION_VERBS))) + r")\b", re.IGNORECASE)
+_URL_RE = re.compile(
+    r"(https?://|www\.|\b[a-z0-9-]+\.(?:com|in|org|net|io|ai|dev|app)\b)", re.IGNORECASE
+)
+_PATH_RE = re.compile(
+    r"(^|\s)(~|\.{1,2})?/[^\s]*"
+    r"|(^|\s)~/?\w"
+    r"|\b[\w-]+\.(?:py|js|ts|tsx|jsx|md|txt|json|ya?ml|toml|sh|csv|log|pdf|html|css|env|lock|cfg|ini|sql|png|jpe?g|gif|zip|tar|gz)\b",
+    re.IGNORECASE,
+)
+_COMMAND_RE = re.compile(
+    r"```|`[^`]+`"
+    r"|(^|\s)\$\s"
+    r"|\b(?:sudo|pip3?|npm|npx|pnpm|yarn|brew|git|curl|wget|pytest|python3?|uv|ls|cd|cat|mkdir|rm|mv|cp|chmod|docker|ollama|hermes|launchctl|killall)\b"
+    r"|--[a-z][\w-]+",
+    re.IGNORECASE,
+)
+_ACTION_PHRASE_RE = re.compile(
+    r"\b(?:terminal|shell|command|script|folder|directory|repo|repository|file|files)\b",
+    re.IGNORECASE,
+)
+
+
+def is_casual_message(text: str, *, max_chars: int = 160, max_words: int = 24) -> bool:
+    """True when a user message is short/casual chat that needs no tools or actions."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if len(t) > max_chars or len(t.split()) > max_words:
+        return False
+    if len(t.splitlines()) > 2:
+        return False
+    if _URL_RE.search(t) or _PATH_RE.search(t) or _COMMAND_RE.search(t):
+        return False
+    if _ACTION_RE.search(t) or _ACTION_PHRASE_RE.search(t):
+        return False
+    return True
+
+
+def in_tool_loop(messages: list[dict[str, Any]]) -> bool:
+    """True when the current turn is mid tool-loop: after the latest user message there is
+    a tool result or an assistant tool_calls message."""
+    last_user = -1
+    for i, msg in enumerate(messages):
+        if str(msg.get("role", "")).lower() == "user":
+            last_user = i
+    tail = messages[last_user + 1:] if last_user >= 0 else messages
+    for msg in tail:
         role = str(msg.get("role", "")).lower()
         if role == "tool" or msg.get("tool_calls"):
             return True
     return False
+
+
+def latest_user_text(messages: list[dict[str, Any]]) -> str:
+    for msg in reversed(messages):
+        if str(msg.get("role", "")).lower() == "user":
+            return extract_text_content(msg.get("content"))
+    return ""
+
+
+def needs_tool_capable_backend(
+    payload: dict[str, Any], *, max_chars: int = 160, max_words: int = 24
+) -> bool:
+    """Return True when the request should go to the tool-capable backend.
+
+    Hermes attaches its tool schemas to every request, so merely having ``tools`` is not
+    enough: mid tool-loop turns and action-like user messages need tools; short casual
+    chat goes to SmrikaLM even when tools are attached.
+    """
+    messages = list(payload.get("messages") or [])
+    if in_tool_loop(messages):
+        return True
+    if payload.get("response_format"):
+        return True
+    has_tools = bool(payload.get("tools") or payload.get("functions"))
+    if not has_tools:
+        # Without tool schemas attached, tool/tool_calls anywhere in history counts.
+        for msg in messages:
+            if str(msg.get("role", "")).lower() == "tool" or msg.get("tool_calls"):
+                return True
+        return False
+    return not is_casual_message(
+        latest_user_text(messages), max_chars=max_chars, max_words=max_words
+    )
 
 
 def _estimate_tokens(text: str) -> int:
@@ -246,8 +419,49 @@ def completion_to_sse_chunks(completion: dict[str, Any]) -> list[bytes]:
     return encoded
 
 
+class UpstreamError(RuntimeError):
+    """Upstream backend failure; its message never contains credentials."""
+
+
+def _describe_http_error(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        detail = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+            parsed = json.loads(body)
+            err = parsed.get("error", parsed) if isinstance(parsed, dict) else parsed
+            detail = err.get("message", "") if isinstance(err, dict) else str(err)
+        except Exception:
+            detail = ""
+        return f"HTTP {exc.code}" + (f": {detail[:300]}" if detail else "")
+    return f"{type(exc).__name__}: {exc}"
+
+
+def iter_sse_events(resp: Any) -> Iterator[bytes]:
+    """Yield raw SSE event blocks (terminated by a blank line) from an upstream stream."""
+    buf: list[bytes] = []
+    for raw_line in resp:
+        line = raw_line if isinstance(raw_line, bytes) else str(raw_line).encode("utf-8")
+        if line.strip() == b"":
+            if buf:
+                yield b"".join(buf) + b"\n"
+                buf = []
+            continue
+        buf.append(line if line.endswith(b"\n") else line + b"\n")
+    if buf:
+        yield b"".join(buf) + b"\n"
+
+
+def sse_event_data(event: bytes) -> str | None:
+    datas = []
+    for line in event.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("data:"):
+            datas.append(line[5:].lstrip())
+    return "\n".join(datas) if datas else None
+
+
 class SmrikaBrainBridge:
-    """Thread-safe coordinator between SmrikaLM and local Ollama."""
+    """Thread-safe coordinator between SmrikaLM, cloud tool backends, and local Ollama."""
 
     def __init__(
         self,
@@ -255,10 +469,14 @@ class SmrikaBrainBridge:
         *,
         smrika_loader: Callable[[], Any] | None = None,
         ollama_caller: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
+        cloud_caller: Callable[[str, dict[str, Any], str], dict[str, Any]] | None = None,
     ) -> None:
         self.config = config or BridgeConfig()
+        self.settings = Settings(self.config.env_file)
         self._smrika_loader = smrika_loader
         self._ollama_caller = ollama_caller
+        self._cloud_caller = cloud_caller
+        self._last_tool_backend: str | None = None
         self._lock = threading.Lock()
         self._smrika_model: Any | None = None
         self._smrika_error: str | None = None
@@ -323,40 +541,177 @@ class SmrikaBrainBridge:
             how = str(getattr(model, "last_how", "") or "smrika_lm")
             return reply, how
 
-    def _call_ollama(self, payload: dict[str, Any], target_model: str) -> dict[str, Any]:
-        if self._ollama_caller is not None:
-            return self._ollama_caller(payload, target_model)
+    # -- Tool backends ------------------------------------------------------
+    def groq_key(self) -> str:
+        return self.settings.get("GROQ_API_KEY")
 
-        messages = list(payload.get("messages") or [])
+    def nvidia_key(self) -> str:
+        return self.settings.get("NVIDIA_API_KEY")
+
+    def tool_backend_preference(self) -> str:
+        pref = self.settings.get("SMRIKA_TOOL_BACKEND", "auto").lower()
+        return pref if pref in ("auto", "groq", "nvidia", "ollama") else "auto"
+
+    def tool_backend_chain(self, force: str | None = None) -> list[str]:
+        """Ordered tool backends to try: Groq -> NVIDIA -> Ollama (configurable).
+
+        ``force`` ("groq" / "nvidia") puts that provider first when it is configured.
+        Cloud providers without a key are skipped; Ollama is always the last resort.
+        """
+        available = {"groq": bool(self.groq_key()), "nvidia": bool(self.nvidia_key())}
+        pref = force or self.tool_backend_preference()
+        if pref == "ollama":
+            return ["ollama"]
+        if pref == "nvidia":
+            order = ["nvidia", "groq", "ollama"]
+        else:
+            order = ["groq", "nvidia", "ollama"]
+        return [b for b in order if b == "ollama" or available[b]]
+
+    def active_tool_backend(self) -> str:
+        chain = self.tool_backend_chain()
+        return chain[0] if chain else "ollama"
+
+    def _cloud_settings(self, backend: str) -> tuple[str, str, str]:
+        """Return (base_url, api_key, model) for a cloud backend."""
+        if backend == "groq":
+            return (
+                self.settings.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/"),
+                self.groq_key(),
+                self.settings.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            )
+        return (
+            self.settings.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/"),
+            self.nvidia_key(),
+            self.settings.get("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct"),
+        )
+
+    @staticmethod
+    def _prepare_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        messages = [dict(m) for m in (payload.get("messages") or []) if isinstance(m, dict)]
         has_system = any(str(m.get("role", "")).lower() == "system" for m in messages)
         if not has_system:
             messages.insert(0, {"role": "system", "content": SMRIKA_SYSTEM_PROMPT})
+        for m in messages:
+            if m.get("content") is None and str(m.get("role", "")).lower() == "assistant":
+                m["content"] = ""
+        return messages
 
+    def _build_upstream_body(
+        self, payload: dict[str, Any], model: str, *, stream: bool, backend: str
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {
-            "model": target_model,
-            "messages": messages,
-            "stream": False,
-            "keep_alive": self.config.ollama_keep_alive,
-            "options": {
-                "num_ctx": self.config.ollama_num_ctx,
-            },
+            "model": model,
+            "messages": self._prepare_messages(payload),
+            "stream": stream,
         }
-        for passthrough in ("tools", "tool_choice", "temperature", "top_p", "max_tokens", "stop", "response_format"):
-            if passthrough in payload and payload[passthrough] is not None:
+        for passthrough in (
+            "tools", "tool_choice", "temperature", "top_p", "max_tokens", "stop",
+            "response_format", "parallel_tool_calls", "seed",
+        ):
+            if payload.get(passthrough) is not None:
                 body[passthrough] = payload[passthrough]
+        if payload.get("max_completion_tokens") is not None and "max_tokens" not in body:
+            body["max_tokens"] = payload["max_completion_tokens"]
+        if not body.get("tools"):
+            body.pop("tools", None)
+            body.pop("tool_choice", None)
+            body.pop("parallel_tool_calls", None)
+        if backend == "ollama":
+            body["keep_alive"] = self.config.ollama_keep_alive
+            body["options"] = {"num_ctx": self.config.ollama_num_ctx}
+            # Disable hidden reasoning tokens on thinking models (qwen3.5) so the
+            # local fallback stays snappy.
+            think = self.settings.get("SMRIKA_OLLAMA_THINK", "false").lower() in (
+                "1", "true", "yes", "on",
+            )
+            body["think"] = think
+            body["reasoning_effort"] = "medium" if think else "none"
+        return body
 
-        url = f"{self.config.ollama_url}/v1/chat/completions"
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=self.config.request_timeout) as resp:
+    def _open_upstream(
+        self, backend: str, payload: dict[str, Any], target_model: str | None, *, stream: bool
+    ) -> tuple[Any, str]:
+        if backend == "ollama":
+            model = target_model or self.config.ollama_model
+            url = f"{self.config.ollama_url}/v1/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            label = f"ollama:{model}"
+        else:
+            base, key, model = self._cloud_settings(backend)
+            if not key:
+                raise UpstreamError(f"{backend} is not configured")
+            url = f"{base}/chat/completions"
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+            label = f"{backend}:{model}"
+        if stream:
+            headers["Accept"] = "text/event-stream"
+        body = self._build_upstream_body(payload, model, stream=stream, backend=backend)
+
+        def _send(b: dict[str, Any]) -> Any:
+            req = urllib.request.Request(
+                url, data=json.dumps(b).encode("utf-8"), headers=headers, method="POST"
+            )
+            return urllib.request.urlopen(req, timeout=self.config.request_timeout)
+
+        try:
+            return _send(body), label
+        except urllib.error.HTTPError as exc:
+            desc = _describe_http_error(exc)
+            # Some builds reject unknown fields such as "think"; retry without them.
+            if backend == "ollama" and exc.code == 400 and "think" in body:
+                body.pop("think", None)
+                body.pop("reasoning_effort", None)
+                try:
+                    return _send(body), label
+                except Exception as exc2:
+                    raise UpstreamError(f"{label} failed ({_describe_http_error(exc2)})") from None
+            raise UpstreamError(f"{label} failed ({desc})") from None
+        except Exception as exc:
+            raise UpstreamError(f"{label} failed ({_describe_http_error(exc)})") from None
+
+    def _call_backend(
+        self, backend: str, payload: dict[str, Any], target_model: str | None = None
+    ) -> dict[str, Any]:
+        if backend == "ollama" and self._ollama_caller is not None:
+            data = self._ollama_caller(payload, target_model or self.config.ollama_model)
+            data.setdefault("smrika_backend", f"ollama:{target_model or self.config.ollama_model}")
+            return data
+        if backend in ("groq", "nvidia") and self._cloud_caller is not None:
+            _, _, model = self._cloud_settings(backend)
+            data = self._cloud_caller(backend, payload, model)
+            data.setdefault("smrika_backend", f"{backend}:{model}")
+            return data
+        resp, label = self._open_upstream(backend, payload, target_model, stream=False)
+        with resp:
             raw = resp.read().decode("utf-8")
         data = json.loads(raw)
-        data["smrika_backend"] = f"ollama:{target_model}"
+        if not isinstance(data, dict) or not data.get("choices"):
+            raise UpstreamError(f"{label} returned no choices")
+        data["smrika_backend"] = label
         return data
+
+    def _call_ollama(self, payload: dict[str, Any], target_model: str) -> dict[str, Any]:
+        return self._call_backend("ollama", payload, target_model)
+
+    def call_tool_backend(
+        self, payload: dict[str, Any], *, force: str | None = None
+    ) -> dict[str, Any]:
+        """Try tool backends in priority order, falling back on failure."""
+        errors: list[str] = []
+        for backend in self.tool_backend_chain(force):
+            try:
+                data = self._call_backend(backend, payload)
+                self._last_tool_backend = data.get("smrika_backend")
+                if errors:
+                    data["smrika_fallback_errors"] = errors
+                return data
+            except Exception as exc:
+                errors.append(
+                    str(exc) if isinstance(exc, UpstreamError)
+                    else f"{backend}: {type(exc).__name__}: {exc}"
+                )
+        raise UpstreamError("; ".join(errors) or "no tool backend available")
 
     def check_ollama_models(self) -> list[str]:
         try:
@@ -373,6 +728,8 @@ class SmrikaBrainBridge:
             {"id": "smrika-hybrid", "object": "model", "created": now, "owned_by": "smrika"},
             {"id": "smrika-lm", "object": "model", "created": now, "owned_by": "smrika"},
             {"id": "smrika-ollama", "object": "model", "created": now, "owned_by": "smrika"},
+            {"id": "smrika-groq", "object": "model", "created": now, "owned_by": "groq"},
+            {"id": "smrika-nvidia", "object": "model", "created": now, "owned_by": "nvidia"},
         ]
         for name in self.check_ollama_models():
             models.append({"id": f"ollama:{name}", "object": "model", "created": now, "owned_by": "ollama"})
@@ -380,6 +737,8 @@ class SmrikaBrainBridge:
 
     def health(self) -> dict[str, Any]:
         ollama_models = self.check_ollama_models()
+        _, _, groq_model = self._cloud_settings("groq")
+        _, _, nvidia_model = self._cloud_settings("nvidia")
         return {
             "status": "ok",
             "smrika_home": self.config.smrika_home,
@@ -392,26 +751,51 @@ class SmrikaBrainBridge:
             "ollama_models": ollama_models,
             "ollama_num_ctx": self.config.ollama_num_ctx,
             "ollama_keep_alive": self.config.ollama_keep_alive,
+            "tool_backend": self.active_tool_backend(),
+            "tool_backend_preference": self.tool_backend_preference(),
+            "tool_backend_chain": self.tool_backend_chain(),
+            "last_tool_backend": self._last_tool_backend,
+            "groq_configured": bool(self.groq_key()),
+            "nvidia_configured": bool(self.nvidia_key()),
+            "groq_model": groq_model,
+            "nvidia_model": nvidia_model,
         }
 
-    def complete(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _limits(self) -> tuple[int, int]:
+        try:
+            max_chars = int(self.settings.get("SMRIKA_CASUAL_MAX_CHARS", "160"))
+        except ValueError:
+            max_chars = 160
+        try:
+            max_words = int(self.settings.get("SMRIKA_CASUAL_MAX_WORDS", "24"))
+        except ValueError:
+            max_words = 24
+        return max_chars, max_words
+
+    def route_for(self, payload: dict[str, Any]) -> str:
+        """Return the route kind: 'ollama-direct', 'groq', 'nvidia', 'tools', or 'smrika'."""
         requested_model = str(payload.get("model") or "smrika-hybrid").strip()
+        if requested_model == "smrika-ollama" or requested_model.startswith("ollama:"):
+            return "ollama-direct"
+        if requested_model in ("smrika-groq", "smrika-nvidia"):
+            return requested_model.split("-", 1)[1]
+        max_chars, max_words = self._limits()
+        if requested_model == "smrika-hybrid" and needs_tool_capable_backend(
+            payload, max_chars=max_chars, max_words=max_words
+        ):
+            return "tools"
+        return "smrika"
+
+    def _smrika_or_fallback(
+        self, payload: dict[str, Any], requested_model: str, *, allow_fallback: bool = True
+    ) -> dict[str, Any]:
         messages = list(payload.get("messages") or [])
         user_text, history = messages_to_smrika_turn(messages)
-
-        if requested_model == "smrika-ollama" or requested_model.startswith("ollama:"):
-            target = (
-                requested_model.split(":", 1)[1]
-                if requested_model.startswith("ollama:")
-                else self.config.ollama_model
-            )
-            return self._call_ollama(payload, target)
-
-        use_tools = needs_tool_capable_backend(payload)
-        if requested_model == "smrika-hybrid" and use_tools:
-            return self._call_ollama(payload, self.config.ollama_model)
-
-        reply, how = self._call_smrika_lm(user_text, history)
+        how = "smrika_lm"
+        try:
+            reply, how = self._call_smrika_lm(user_text, history)
+        except Exception as exc:
+            reply, how = None, f"{type(exc).__name__}: {exc}"
         if reply:
             return build_chat_completion_response(
                 model=requested_model,
@@ -419,21 +803,152 @@ class SmrikaBrainBridge:
                 prompt_text=user_text,
                 backend_info=f"smrika_lm:{how}",
             )
+        if allow_fallback:
+            try:
+                return self.call_tool_backend(payload)
+            except Exception as exc:
+                detail = str(exc)
+        else:
+            detail = "tool backends unavailable"
+        fallback_msg = (
+            f"Smrika brain could not reach SmrikaLM ({how}) or any tool backend ({detail}). "
+            "Start Ollama ('ollama serve'), add GROQ_API_KEY / NVIDIA_API_KEY with "
+            "scripts/set-smrika-keys.sh, or set SMRIKA_HOME to your ~/BABY/baby folder."
+        )
+        return build_chat_completion_response(
+            model=requested_model,
+            content=fallback_msg,
+            prompt_text=user_text,
+            backend_info="smrika_fallback_error",
+        )
 
-        try:
-            return self._call_ollama(payload, self.config.ollama_model)
-        except Exception as exc:
-            fallback_msg = (
-                f"Smrika brain could not reach SmrikaLM ({how}) or Ollama "
-                f"({self.config.ollama_url}: {type(exc).__name__}: {exc}). "
-                "Start Ollama ('ollama serve') or set SMRIKA_HOME to your ~/BABY/baby folder."
+    def complete(self, payload: dict[str, Any]) -> dict[str, Any]:
+        requested_model = str(payload.get("model") or "smrika-hybrid").strip()
+        route = self.route_for(payload)
+
+        if route == "ollama-direct":
+            target = (
+                requested_model.split(":", 1)[1]
+                if requested_model.startswith("ollama:")
+                else self.config.ollama_model
             )
-            return build_chat_completion_response(
-                model=requested_model,
-                content=fallback_msg,
-                prompt_text=user_text,
-                backend_info="smrika_fallback_error",
+            return self._call_ollama(payload, target)
+
+        if route in ("groq", "nvidia"):
+            return self.call_tool_backend(payload, force=route)
+
+        if route == "tools":
+            try:
+                return self.call_tool_backend(payload)
+            except Exception:
+                # Last resort: answer with SmrikaLM rather than failing the turn.
+                return self._smrika_or_fallback(payload, requested_model, allow_fallback=False)
+
+        return self._smrika_or_fallback(payload, requested_model)
+
+    # -- Streaming ----------------------------------------------------------
+    def _stream_backend(
+        self, backend: str, payload: dict[str, Any], target_model: str | None = None
+    ) -> Iterator[bytes]:
+        """Yield SSE event blocks from a backend, preserving tool call deltas."""
+        injected = (backend == "ollama" and self._ollama_caller is not None) or (
+            backend in ("groq", "nvidia") and self._cloud_caller is not None
+        )
+        if injected:
+            data = self._call_backend(backend, payload, target_model)
+            self._last_tool_backend = data.get("smrika_backend")
+            yield from completion_to_sse_chunks(data)
+            return
+        resp, label = self._open_upstream(backend, payload, target_model, stream=True)
+        with resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/event-stream" not in ctype:
+                data = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(data, dict) or not data.get("choices"):
+                    raise UpstreamError(f"{label} returned no choices")
+                data["smrika_backend"] = label
+                self._last_tool_backend = label
+                yield from completion_to_sse_chunks(data)
+                return
+            events = iter_sse_events(resp)
+            first = next(events, None)
+            if first is None:
+                raise UpstreamError(f"{label} returned an empty stream")
+            self._last_tool_backend = label
+            saw_done = False
+            for event in [first, *events]:
+                data_str = sse_event_data(event)
+                if data_str is not None and data_str.strip() == "[DONE]":
+                    saw_done = True
+                    break
+                yield event
+            yield b"data: [DONE]\n\n"
+            del saw_done
+
+    def _stream_tool_backend(
+        self, payload: dict[str, Any], *, force: str | None = None
+    ) -> Iterator[bytes]:
+        errors: list[str] = []
+        for backend in self.tool_backend_chain(force):
+            try:
+                gen = self._stream_backend(backend, payload)
+                first = next(gen)
+            except StopIteration:
+                errors.append(f"{backend}: empty stream")
+                continue
+            except Exception as exc:
+                errors.append(
+                    str(exc) if isinstance(exc, UpstreamError)
+                    else f"{backend}: {type(exc).__name__}: {exc}"
+                )
+                continue
+
+            def _chain(first: bytes = first, gen: Iterator[bytes] = gen) -> Iterator[bytes]:
+                yield first
+                yield from gen
+
+            return _chain()
+        raise UpstreamError("; ".join(errors) or "no tool backend available")
+
+    def stream(self, payload: dict[str, Any]) -> Iterator[bytes]:
+        """Return an iterator of SSE byte blocks.
+
+        Upstream connections are opened eagerly so a failing backend can fall back to the
+        next one before any bytes are sent to the client.
+        """
+        requested_model = str(payload.get("model") or "smrika-hybrid").strip()
+        route = self.route_for(payload)
+
+        if route == "ollama-direct":
+            target = (
+                requested_model.split(":", 1)[1]
+                if requested_model.startswith("ollama:")
+                else self.config.ollama_model
             )
+            return self._stream_backend("ollama", payload, target)
+
+        if route in ("groq", "nvidia"):
+            return self._stream_tool_backend(payload, force=route)
+
+        if route == "tools":
+            try:
+                return self._stream_tool_backend(payload)
+            except Exception:
+                completion = self._smrika_or_fallback(
+                    payload, requested_model, allow_fallback=False
+                )
+                return iter(completion_to_sse_chunks(completion))
+
+        completion = self._smrika_or_fallback(payload, requested_model)
+        backend = str(completion.get("smrika_backend", ""))
+        if backend and not backend.startswith(("smrika_lm", "smrika_fallback")):
+            # SmrikaLM declined and a tool backend answered; re-stream from that backend
+            # so tool call deltas arrive natively.
+            try:
+                return self._stream_tool_backend(payload)
+            except Exception:
+                pass
+        return iter(completion_to_sse_chunks(completion))
 
 
 def _make_handler(bridge: SmrikaBrainBridge) -> type[http.server.BaseHTTPRequestHandler]:
@@ -458,6 +973,12 @@ def _make_handler(bridge: SmrikaBrainBridge) -> type[http.server.BaseHTTPRequest
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _write_chunk(self, data: bytes) -> None:
+            if not data:
+                return
+            self.wfile.write(f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n")
+            self.wfile.flush()
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0].rstrip("/") or "/"
@@ -488,24 +1009,45 @@ def _make_handler(bridge: SmrikaBrainBridge) -> type[http.server.BaseHTTPRequest
                 self._send_json(400, {"error": {"message": f"Invalid JSON: {exc}"}})
                 return
 
-            try:
-                completion = bridge.complete(payload)
-            except urllib.error.URLError as exc:
-                self._send_json(502, {"error": {"message": f"Upstream Ollama error: {exc}"}})
-                return
-            except Exception as exc:
-                self._send_json(500, {"error": {"message": f"Smrika brain error: {exc}"}})
-                return
-
             if payload.get("stream"):
-                chunks = completion_to_sse_chunks(completion)
-                body = b"".join(chunks)
+                try:
+                    events = bridge.stream(payload)
+                except Exception as exc:
+                    self._send_json(502, {"error": {"message": f"Smrika brain upstream error: {exc}"}}) 
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    for event in events:
+                        self._write_chunk(event)
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except Exception as exc:
+                    err = {"error": {"message": f"Smrika brain stream error: {type(exc).__name__}"}}
+                    try:
+                        self._write_chunk(f"data: {json.dumps(err)}\n\n".encode("utf-8"))
+                        self._write_chunk(b"data: [DONE]\n\n")
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+                return
+
+            try:
+                completion = bridge.complete(payload)
+            except urllib.error.URLError as exc:
+                self._send_json(502, {"error": {"message": f"Upstream error: {exc}"}}) 
+                return
+            except Exception as exc:
+                self._send_json(
+                    502 if isinstance(exc, UpstreamError) else 500,
+                    {"error": {"message": f"Smrika brain error: {exc}"}},
+                )
                 return
 
             self._send_json(200, completion)
@@ -563,7 +1105,8 @@ def main(argv: list[str] | None = None) -> int:
     server = create_server(bridge)
     print(
         f"[smrika-brain] Listening on http://{cfg.host}:{cfg.port}/v1 "
-        f"(smrika_home={cfg.smrika_home}, ollama={cfg.ollama_model}, num_ctx={cfg.ollama_num_ctx})",
+        f"(smrika_home={cfg.smrika_home}, ollama={cfg.ollama_model}, num_ctx={cfg.ollama_num_ctx}, "
+        f"tool_backend={bridge.active_tool_backend()})",
         flush=True,
     )
     try:

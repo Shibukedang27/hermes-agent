@@ -176,3 +176,299 @@ def test_http_bridge_endpoints_json_and_sse_streaming():
     finally:
         server.shutdown()
         server.server_close()
+
+# ---------------------------------------------------------------------------
+# Fast casual routing + Groq / NVIDIA tool backends
+# ---------------------------------------------------------------------------
+
+import http.server
+import os
+
+import pytest
+
+from smrika_brain.server import in_tool_loop, is_casual_message
+
+TOOLS = [{"type": "function", "function": {"name": "terminal"}}]
+CLOUD_ENV = (
+    "GROQ_API_KEY", "NVIDIA_API_KEY", "GROQ_MODEL", "NVIDIA_MODEL", "GROQ_BASE_URL",
+    "NVIDIA_BASE_URL", "SMRIKA_TOOL_BACKEND",
+)
+FAKE_GROQ = "fake-groq-value-for-tests"
+FAKE_NVIDIA = "fake-nvidia-value-for-tests"
+
+
+@pytest.fixture
+def clean_env(monkeypatch, tmp_path):
+    for k in CLOUD_ENV:
+        monkeypatch.delenv(k, raising=False)
+    env_file = tmp_path / "hermes.env"
+    env_file.write_text("SMRIKA_API_KEY=smrika-local\n")
+    monkeypatch.setenv("SMRIKA_ENV_FILE", str(env_file))
+    return env_file
+
+
+def _make_bridge(fake_lm=None):
+    calls = {"ollama": [], "cloud": []}
+
+    def fake_ollama(payload, target_model):
+        calls["ollama"].append(target_model)
+        return build_chat_completion_response(
+            model=target_model, content="ollama says hi", backend_info=f"ollama:{target_model}"
+        )
+
+    def fake_cloud(backend, payload, model):
+        calls["cloud"].append(backend)
+        return build_chat_completion_response(
+            model=model,
+            content="",
+            tool_calls=[{"id": "call_1", "type": "function",
+                         "function": {"name": "terminal", "arguments": "{\"command\": \"ls\"}"}}],
+            backend_info=f"{backend}:{model}",
+        )
+
+    bridge = SmrikaBrainBridge(
+        BridgeConfig(ollama_model="qwen3.5:2b", env_file=os.environ["SMRIKA_ENV_FILE"]),
+        smrika_loader=lambda: fake_lm or _FakeSmrikaLM("Hey ra! Bagunnanu."),
+        ollama_caller=fake_ollama,
+        cloud_caller=fake_cloud,
+    )
+    return bridge, calls
+
+
+def test_is_casual_message_detection():
+    for t in ("hi", "em chesthunnav?", "ela unnav?", "thanks bro", "who are you?"):
+        assert is_casual_message(t), t
+    for t in (
+        "list files in ~/hermes-agent", "run pytest", "read README.md", "open https://example.com",
+        "check disk space", "```ls```", "git status", "delete the old file",
+    ):
+        assert not is_casual_message(t), t
+
+
+def test_in_tool_loop_only_after_latest_user_message():
+    assert in_tool_loop([
+        {"role": "user", "content": "list files"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "a.py"},
+    ])
+    # Earlier tool loop finished, then a new casual user message -> not mid-loop.
+    assert not in_tool_loop([
+        {"role": "user", "content": "list files"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "a.py"},
+        {"role": "assistant", "content": "a.py"},
+        {"role": "user", "content": "hi"},
+    ])
+
+
+@pytest.mark.parametrize("text", ["hi", "em chesthunnav?"])
+def test_casual_chat_with_tools_attached_goes_to_smrika_lm(clean_env, monkeypatch, text):
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ)
+    bridge, calls = _make_bridge()
+    resp = bridge.complete({
+        "model": "smrika-hybrid",
+        "messages": [{"role": "system", "content": "You are Hermes"},
+                     {"role": "user", "content": text}],
+        "tools": TOOLS,
+    })
+    assert resp["smrika_backend"].startswith("smrika_lm:")
+    assert calls["cloud"] == [] and calls["ollama"] == []
+
+
+def _action_payload(text="list files in ~/hermes-agent"):
+    return {"model": "smrika-hybrid", "messages": [{"role": "user", "content": text}], "tools": TOOLS}
+
+
+def test_action_turn_routes_to_groq_when_configured(clean_env, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ)
+    monkeypatch.setenv("NVIDIA_API_KEY", FAKE_NVIDIA)
+    bridge, calls = _make_bridge()
+    for text in ("list files in ~/hermes-agent", "run pytest"):
+        resp = bridge.complete(_action_payload(text))
+        assert resp["smrika_backend"] == "groq:llama-3.3-70b-versatile"
+        assert resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "terminal"
+    assert calls["cloud"] == ["groq", "groq"]
+
+
+def test_mid_tool_loop_routes_to_tool_backend(clean_env, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ)
+    bridge, calls = _make_bridge()
+    resp = bridge.complete({
+        "model": "smrika-hybrid",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ],
+        "tools": TOOLS,
+    })
+    assert resp["smrika_backend"].startswith("groq:")
+
+
+def test_action_turn_falls_back_to_nvidia_then_ollama(clean_env, monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", FAKE_NVIDIA)
+    bridge, calls = _make_bridge()
+    resp = bridge.complete(_action_payload("run pytest"))
+    assert resp["smrika_backend"] == "nvidia:meta/llama-3.3-70b-instruct"
+
+    monkeypatch.delenv("NVIDIA_API_KEY")
+    bridge, calls = _make_bridge()
+    resp = bridge.complete(_action_payload("run pytest"))
+    assert resp["smrika_backend"] == "ollama:qwen3.5:2b"
+    assert calls["cloud"] == []
+
+
+def test_groq_failure_falls_back_to_nvidia(clean_env, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ)
+    monkeypatch.setenv("NVIDIA_API_KEY", FAKE_NVIDIA)
+    bridge, calls = _make_bridge()
+
+    def flaky(backend, payload, model):
+        if backend == "groq":
+            raise RuntimeError("groq down")
+        calls["cloud"].append(backend)
+        return build_chat_completion_response(model=model, content="nvidia ok")
+
+    bridge._cloud_caller = flaky
+    resp = bridge.complete(_action_payload())
+    assert resp["smrika_backend"].startswith("nvidia:")
+    assert resp["smrika_fallback_errors"]
+
+
+def test_keys_and_backend_read_from_hermes_env_file(clean_env, monkeypatch):
+    clean_env.write_text(
+        "SMRIKA_API_KEY=smrika-local\n"
+        f"export GROQ_API_KEY='{FAKE_GROQ}'\n"
+        "GROQ_MODEL=\"openai/gpt-oss-20b\"\n"
+    )
+    bridge, calls = _make_bridge()
+    assert bridge.health()["groq_configured"] is True
+    resp = bridge.complete(_action_payload())
+    assert resp["smrika_backend"] == "groq:openai/gpt-oss-20b"
+
+    clean_env.write_text(f"NVIDIA_API_KEY={FAKE_NVIDIA}\nSMRIKA_TOOL_BACKEND=ollama\n")
+    os.utime(clean_env, (1, 1))  # force a different mtime
+    bridge, calls = _make_bridge()
+    h = bridge.health()
+    assert h["nvidia_configured"] is True and h["groq_configured"] is False
+    assert h["tool_backend"] == "ollama"
+    assert bridge.complete(_action_payload())["smrika_backend"] == "ollama:qwen3.5:2b"
+
+
+def test_explicit_smrika_groq_and_nvidia_models(clean_env, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ)
+    monkeypatch.setenv("NVIDIA_API_KEY", FAKE_NVIDIA)
+    bridge, calls = _make_bridge()
+    msgs = [{"role": "user", "content": "hi"}]
+    assert bridge.complete({"model": "smrika-groq", "messages": msgs})["smrika_backend"].startswith("groq:")
+    assert bridge.complete({"model": "smrika-nvidia", "messages": msgs})["smrika_backend"].startswith("nvidia:")
+    ids = {m["id"] for m in bridge.list_models()["data"]}
+    assert {"smrika-groq", "smrika-nvidia"}.issubset(ids)
+
+
+def _serve(bridge):
+    server = create_server(bridge)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, server.server_address[1]
+
+
+def _post(port, body):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.read().decode(), r.headers
+
+
+def test_health_reports_backend_booleans_without_leaking_keys(clean_env, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ)
+    monkeypatch.setenv("NVIDIA_API_KEY", FAKE_NVIDIA)
+    bridge, _ = _make_bridge()
+    server, port = _serve(bridge)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+            raw = r.read().decode()
+        health = json.loads(raw)
+        assert health["groq_configured"] is True
+        assert health["nvidia_configured"] is True
+        assert health["tool_backend"] == "groq"
+        assert FAKE_GROQ not in raw and FAKE_NVIDIA not in raw
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_streaming_casual_chat_with_tools_comes_from_smrika_lm(clean_env, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ)
+    bridge, calls = _make_bridge(_FakeSmrikaLM("Streaming from Smrika!"))
+    server, port = _serve(bridge)
+    try:
+        sse, headers = _post(port, {
+            "model": "smrika-hybrid", "stream": True,
+            "messages": [{"role": "user", "content": "hi"}], "tools": TOOLS,
+        })
+        assert "Streaming from Smrika!" in sse
+        assert "data: [DONE]" in sse
+        assert calls["cloud"] == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class _FakeUpstream(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    received: list[dict] = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        type(self).received.append({"body": body, "auth": self.headers.get("Authorization")})
+        chunks = [
+            {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+            {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_a", "type": "function", "function": {"name": "terminal", "arguments": ""}}]}, "finish_reason": None}]},
+            {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"command\":\"ls\"}"}}]}, "finish_reason": None}]},
+            {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        ]
+        data = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+        raw = data.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def test_streaming_tool_turn_passes_through_groq_tool_call_deltas(clean_env, monkeypatch):
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeUpstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    _FakeUpstream.received = []
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ)
+    monkeypatch.setenv("GROQ_BASE_URL", f"http://127.0.0.1:{upstream.server_address[1]}/openai/v1")
+    bridge = SmrikaBrainBridge(
+        BridgeConfig(env_file=os.environ["SMRIKA_ENV_FILE"]),
+        smrika_loader=lambda: _FakeSmrikaLM(),
+    )
+    server, port = _serve(bridge)
+    try:
+        sse, headers = _post(port, {**_action_payload(), "stream": True})
+        assert headers.get("Transfer-Encoding") == "chunked"
+        assert sse.count("tool_calls") >= 3
+        assert '\\"command\\":\\"ls\\"' in sse
+        assert "finish_reason\": \"tool_calls" in sse
+        assert sse.rstrip().endswith("data: [DONE]")
+        sent = _FakeUpstream.received[-1]
+        assert sent["auth"] == f"Bearer {FAKE_GROQ}"
+        assert sent["body"]["model"] == "llama-3.3-70b-versatile"
+        assert sent["body"]["stream"] is True
+        assert sent["body"]["tools"] == TOOLS
+    finally:
+        server.shutdown()
+        server.server_close()
+        upstream.shutdown()
+        upstream.server_close()
