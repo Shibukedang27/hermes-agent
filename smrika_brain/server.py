@@ -44,6 +44,14 @@ SMRIKA_SYSTEM_PROMPT = (
 
 
 
+# Default cloud models. The previous defaults (llama-3.3-70b-versatile on Groq,
+# meta/llama-3.3-70b-instruct on NVIDIA NIM) were retired by the providers.
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+# Groq sits behind Cloudflare, which rejects urllib's default User-Agent
+# ("Python-urllib/x.y") with HTTP 403 / Cloudflare error 1010.
+BRIDGE_USER_AGENT = "smrika-brain/1.0"
+
 # Keys that may be read from ~/.hermes/.env (process env always wins).
 ENV_FILE_KEYS = (
     "GROQ_API_KEY",
@@ -578,12 +586,12 @@ class SmrikaBrainBridge:
             return (
                 self.settings.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/"),
                 self.groq_key(),
-                self.settings.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
+                self.settings.get("GROQ_MODEL", DEFAULT_GROQ_MODEL),
             )
         return (
             self.settings.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/"),
             self.nvidia_key(),
-            self.settings.get("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct"),
+            self.settings.get("NVIDIA_MODEL", DEFAULT_NVIDIA_MODEL),
         )
 
     @staticmethod
@@ -635,14 +643,18 @@ class SmrikaBrainBridge:
         if backend == "ollama":
             model = target_model or self.config.ollama_model
             url = f"{self.config.ollama_url}/v1/chat/completions"
-            headers = {"Content-Type": "application/json"}
+            headers = {"Content-Type": "application/json", "User-Agent": BRIDGE_USER_AGENT}
             label = f"ollama:{model}"
         else:
             base, key, model = self._cloud_settings(backend)
             if not key:
                 raise UpstreamError(f"{backend} is not configured")
             url = f"{base}/chat/completions"
-            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {key}",
+                "User-Agent": BRIDGE_USER_AGENT,
+            }
             label = f"{backend}:{model}"
         if stream:
             headers["Accept"] = "text/event-stream"
@@ -705,6 +717,10 @@ class SmrikaBrainBridge:
                 self._last_tool_backend = data.get("smrika_backend")
                 if errors:
                     data["smrika_fallback_errors"] = errors
+                    sys.stderr.write(
+                        f"[smrika-brain] tool backend fallback -> {backend}: " + "; ".join(errors) + "\n"
+                    )
+                    sys.stderr.flush()
                 return data
             except Exception as exc:
                 errors.append(
@@ -907,6 +923,11 @@ class SmrikaBrainBridge:
                 yield first
                 yield from gen
 
+            if errors:
+                sys.stderr.write(
+                    f"[smrika-brain] tool backend fallback -> {backend}: " + "; ".join(errors) + "\n"
+                )
+                sys.stderr.flush()
             return _chain()
         raise UpstreamError("; ".join(errors) or "no tool backend available")
 

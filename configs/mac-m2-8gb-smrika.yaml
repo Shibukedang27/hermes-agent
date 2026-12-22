@@ -26,8 +26,9 @@ runtime:
   nofile_soft_limit: 2048
   disk_reserve_mb: 16
 
-# Keep concurrency lean on 8 GB unified memory
-max_concurrent_sessions: 2
+# Keep concurrency bounded on 8 GB unified memory; 4 leaves room for a one-shot
+# `hermes chat -q` while an interactive CLI is open (idle sessions hold a slot).
+max_concurrent_sessions: 4
 group_sessions_per_user: true
 
 # Reap idle headless browser sessions fast to protect 8 GB RAM

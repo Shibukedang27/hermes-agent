@@ -285,7 +285,7 @@ def test_action_turn_routes_to_groq_when_configured(clean_env, monkeypatch):
     bridge, calls = _make_bridge()
     for text in ("list files in ~/hermes-agent", "run pytest"):
         resp = bridge.complete(_action_payload(text))
-        assert resp["smrika_backend"] == "groq:llama-3.3-70b-versatile"
+        assert resp["smrika_backend"] == "groq:openai/gpt-oss-120b"
         assert resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "terminal"
     assert calls["cloud"] == ["groq", "groq"]
 
@@ -310,7 +310,7 @@ def test_action_turn_falls_back_to_nvidia_then_ollama(clean_env, monkeypatch):
     monkeypatch.setenv("NVIDIA_API_KEY", FAKE_NVIDIA)
     bridge, calls = _make_bridge()
     resp = bridge.complete(_action_payload("run pytest"))
-    assert resp["smrika_backend"] == "nvidia:meta/llama-3.3-70b-instruct"
+    assert resp["smrika_backend"] == "nvidia:nvidia/nemotron-3.5-lightning-30b-a3b"
 
     monkeypatch.delenv("NVIDIA_API_KEY")
     bridge, calls = _make_bridge()
@@ -428,7 +428,7 @@ class _FakeUpstream(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        type(self).received.append({"body": body, "auth": self.headers.get("Authorization")})
+        type(self).received.append({"body": body, "auth": self.headers.get("Authorization"), "ua": self.headers.get("User-Agent")})
         chunks = [
             {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
             {"id": "x", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_a", "type": "function", "function": {"name": "terminal", "arguments": ""}}]}, "finish_reason": None}]},
@@ -464,11 +464,22 @@ def test_streaming_tool_turn_passes_through_groq_tool_call_deltas(clean_env, mon
         assert sse.rstrip().endswith("data: [DONE]")
         sent = _FakeUpstream.received[-1]
         assert sent["auth"] == f"Bearer {FAKE_GROQ}"
-        assert sent["body"]["model"] == "llama-3.3-70b-versatile"
+        assert sent["body"]["model"] == "openai/gpt-oss-120b"
         assert sent["body"]["stream"] is True
         assert sent["body"]["tools"] == TOOLS
+        # Cloudflare in front of Groq bans urllib default Python-urllib signature.
+        assert sent["ua"] == "smrika-brain/1.0"
     finally:
         server.shutdown()
         server.server_close()
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_default_cloud_models_are_current(clean_env, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ)
+    monkeypatch.setenv("NVIDIA_API_KEY", FAKE_NVIDIA)
+    bridge, _ = _make_bridge()
+    health = bridge.health()
+    assert health["groq_model"] == "openai/gpt-oss-120b"
+    assert health["nvidia_model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
